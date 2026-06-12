@@ -1,0 +1,53 @@
+# docker-compose.yml
+# This file starts 3 services:
+#   1. Zookeeper - Kafka needs this to manage its cluster
+#   2. Kafka     - The message broker (events flow through here)
+#   3. PostgreSQL - The database where we store processed events
+
+version: '3.8'
+
+services:
+  # Zookeeper: Kafka's coordination service
+  # Think of it as a "manager" that helps Kafka brokers communicate
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181   # Port Kafka uses to connect to Zookeeper
+    ports:
+      - "2181:2181"
+
+  # Kafka: The message broker
+  # Producers send messages here, Consumers read messages from here
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on:
+      - zookeeper    # Kafka starts AFTER Zookeeper is ready
+    ports:
+      - "9092:9092"  # Port our Go app uses to connect to Kafka
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      # Auto-create topics when producer first sends a message
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  # PostgreSQL: Our database to store processed events
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: olake_user
+      POSTGRES_PASSWORD: olake_pass
+      POSTGRES_DB: stream_db
+    volumes:
+      # This runs init.sql when the database starts for the first time
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:    # Persistent storage so data survives container restarts
