@@ -15,7 +15,7 @@ package main
 
 import (
 	"context"
-	"flag"     // For parsing command-line arguments
+	"flag" // For parsing command-line arguments
 	"fmt"
 	"log"
 	"os"
@@ -52,7 +52,7 @@ func main() {
 	// to our producer/consumer. When Ctrl+C is pressed, we cancel the
 	// context, and the producer/consumer stop gracefully.
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()  // Clean up the context when main exits
+	defer cancel() // Clean up the context when main exits
 
 	// Listen for Ctrl+C (SIGINT) or kill signal (SIGTERM)
 	sigChan := make(chan os.Signal, 1)
@@ -61,22 +61,28 @@ func main() {
 	// Run this in a goroutine (background thread)
 	// When Ctrl+C is pressed, it cancels the context
 	go func() {
-		sig := <-sigChan  // Wait for the signal
+		sig := <-sigChan // Wait for the signal
 		log.Printf("\n⚠️  Received signal: %v. Shutting down gracefully...\n", sig)
-		cancel()  // Cancel the context → stops producer/consumer
+		cancel() // Cancel the context → stops producer/consumer
 	}()
 
 	// ── Step 3: Run the selected mode ────────────────────────────────
+	// Settings come from environment variables (see config.go).
+	cfg := LoadConfig()
 	var err error
 
 	switch *mode {
 	case "producer":
 		log.Println("🚀 Starting Kafka Stream Processor in PRODUCER mode...")
-		err = StartProducer(ctx)
+		shutdownTracing := InitTracing(ctx, "go-order-simulator")
+		defer shutdownTracing()
+		err = StartProducer(ctx, cfg)
 
 	case "consumer":
 		log.Println("🚀 Starting Kafka Stream Processor in CONSUMER mode...")
-		err = StartConsumer(ctx)
+		shutdownTracing := InitTracing(ctx, "go-order-archiver")
+		defer shutdownTracing()
+		err = StartConsumer(ctx, cfg)
 
 	default:
 		fmt.Printf("❌ Unknown mode: '%s'. Use 'producer' or 'consumer'\n", *mode)
@@ -85,7 +91,8 @@ func main() {
 
 	// ── Step 4: Handle any errors ────────────────────────────────────
 	if err != nil {
-		log.Fatalf("❌ Application error: %v\n", err)
+		log.Printf("❌ Application error: %v\n", err)
+		os.Exit(1)
 	}
 
 	log.Println("✅ Shutdown complete. Goodbye!")

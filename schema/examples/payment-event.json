@@ -1,0 +1,9 @@
+{
+  "event_id": "9a4c2e11-6f3b-4c55-b0e2-0d1e2f3a4b5c",
+  "order_id": "ORD-20261206-7c1e9a",
+  "type": "PAYMENT_FAILED",
+  "customer_id": "CUST-001",
+  "amount": 598.0,
+  "reason": "customer flagged by fraud detection",
+  "occurred_at": "2026-12-06T15:30:00.400Z"
+}

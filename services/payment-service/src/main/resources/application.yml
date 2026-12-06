@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: payment-service
+  config:
+    import: classpath:shared-defaults.yml
+  kafka:
+    consumer:
+      group-id: payment-service
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/payments_db
+    username: ${POSTGRES_USER:olake_user}
+    password: ${POSTGRES_PASSWORD:olake_pass}
+
+server:
+  port: ${PORT:8083}
+
+payment:
+  card-limit: 1500              # orders above ₹1500 are declined (exercises the compensation path)
+  random-decline-rate: 0.05     # 5% of other payments fail at the "bank"
+  fraud-flag-duration: PT10M    # how long a fraud alert blocks a customer

@@ -11,7 +11,8 @@
 package main
 
 import (
-	"database/sql"  // Go's built-in database interface
+	"context"
+	"database/sql" // Go's built-in database interface
 	"fmt"
 	"log"
 	"time"
@@ -25,7 +26,7 @@ import (
 // Database wraps the SQL connection pool
 // In Go, we group related data and functions using structs + methods
 type Database struct {
-	conn *sql.DB   // Connection pool (not a single connection!)
+	conn *sql.DB // Connection pool (not a single connection!)
 }
 
 // NewDatabase creates a new database connection
@@ -46,8 +47,8 @@ func NewDatabase(host, port, user, password, dbname string) (*Database, error) {
 
 	// Configure connection pool settings
 	// These control how many connections Go keeps open to PostgreSQL
-	db.SetMaxOpenConns(10)               // Max 10 simultaneous connections
-	db.SetMaxIdleConns(5)                // Keep 5 idle connections ready
+	db.SetMaxOpenConns(10)                 // Max 10 simultaneous connections
+	db.SetMaxIdleConns(5)                  // Keep 5 idle connections ready
 	db.SetConnMaxLifetime(5 * time.Minute) // Refresh connections every 5 mins
 
 	// NOW we actually try to connect (Ping sends a test query)
@@ -66,19 +67,22 @@ func NewDatabase(host, port, user, password, dbname string) (*Database, error) {
 // This is called "deduplication" - preventing the same event from being
 // stored twice, which is crucial in streaming systems where messages
 // can sometimes be delivered more than once.
-func (db *Database) InsertEvent(event OrderEvent) error {
+func (db *Database) InsertEvent(ctx context.Context, event OrderEvent) error {
 	query := `
-		INSERT INTO order_events 
-			(event_id, customer_name, item, quantity, price, total_amount, order_status, city, created_at)
-		VALUES 
-			($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO order_events
+			(event_id, order_id, customer_id, customer_name, item, quantity, price,
+			 total_amount, order_status, city, source, reason, created_at)
+		VALUES
+			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (event_id) DO NOTHING
 	`
 	// $1, $2, etc. are parameterized queries - they prevent SQL injection attacks
 	// Never concatenate user input directly into SQL strings!
 
-	_, err := db.conn.Exec(query,
+	_, err := db.conn.ExecContext(ctx, query,
 		event.EventID,
+		event.OrderID,
+		event.CustomerID,
 		event.CustomerName,
 		event.Item,
 		event.Quantity,
@@ -86,6 +90,8 @@ func (db *Database) InsertEvent(event OrderEvent) error {
 		event.TotalAmount,
 		event.OrderStatus,
 		event.City,
+		event.Source,
+		event.Reason,
 		event.CreatedAt,
 	)
 
@@ -107,12 +113,15 @@ func (db *Database) GetEventCount() (int, error) {
 	return count, nil
 }
 
-// GetCitySummary returns order count and total revenue per city
+// GetCitySummary returns confirmed order count and revenue per city.
+// The table holds every event of every order, so we count only the
+// "confirmed" events: one per order that made it through the saga.
 // This shows a real analytics use case - exactly what companies run on their data lakes!
 func (db *Database) GetCitySummary() ([]CitySummary, error) {
 	query := `
 		SELECT city, COUNT(*) as order_count, COALESCE(SUM(total_amount), 0) as total_revenue
 		FROM order_events
+		WHERE order_status = 'confirmed'
 		GROUP BY city
 		ORDER BY total_revenue DESC
 	`

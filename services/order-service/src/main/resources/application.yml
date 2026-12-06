@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: order-service
+  config:
+    import: classpath:shared-defaults.yml
+  kafka:
+    consumer:
+      group-id: order-service
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/orders_db
+    username: ${POSTGRES_USER:olake_user}
+    password: ${POSTGRES_PASSWORD:olake_pass}
+
+server:
+  port: ${PORT:8081}
