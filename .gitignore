@@ -29,3 +29,6 @@ pgdata/
 
 # Environment files
 .env
+
+# Maven build output
+target/

@@ -1,0 +1,11 @@
+{
+  "event_id": "0b7f1d2c-1e55-4f0c-8a7e-2b8d7c6a5e41",
+  "order_id": "ORD-20261206-7c1e9a",
+  "type": "STOCK_RESERVED",
+  "customer_id": "CUST-001",
+  "item": "Biryani",
+  "quantity": 2,
+  "total_amount": 598.0,
+  "reason": "",
+  "occurred_at": "2026-12-06T15:30:00.250Z"
+}

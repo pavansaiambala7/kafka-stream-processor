@@ -1,0 +1,46 @@
+# Defaults shared by every Spring Boot service. Each service imports this
+# with spring.config.import and overrides what it needs. Every value can be
+# set from the environment (e.g. KAFKA_BOOTSTRAP_SERVERS, OTLP_TRACES_ENDPOINT).
+spring:
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+    listener:
+      concurrency: 3
+      observation-enabled: true   # continue the trace from the "traceparent" Kafka header
+    template:
+      observation-enabled: true   # write the "traceparent" header on every message we send
+  jackson:
+    property-naming-strategy: SNAKE_CASE   # REST JSON uses the same snake_case as Kafka events
+  flyway:
+    locations: classpath:db/common,classpath:db/migration
+  jpa:
+    open-in-view: false
+
+management:
+  otlp:
+    metrics:
+      export:
+        enabled: false      # Jaeger only takes traces; metrics stay on /actuator/metrics
+  tracing:
+    sampling:
+      probability: 1.0      # trace everything; lower this in a busy production system
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+logging:
+  pattern:
+    correlation: "[${spring.application.name:},%X{traceId:-},%X{spanId:-}] "

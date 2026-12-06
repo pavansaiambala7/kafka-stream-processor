@@ -1,0 +1,22 @@
+spring:
+  application:
+    name: fraud-service
+  config:
+    import: classpath:shared-defaults.yml
+  kafka:
+    streams:
+      application-id: fraud-service
+      properties:
+        processing.guarantee: exactly_once_v2   # state store, offsets and alerts are committed together
+        commit.interval.ms: 200
+        num.stream.threads: 1
+        replication.factor: 1                   # single local broker; use 3 in production
+
+server:
+  port: ${PORT:8084}
+
+fraud:
+  window: PT1M          # tumbling 1-minute windows per customer
+  grace: PT10S          # accept events up to 10s late
+  max-orders: 12        # > 12 orders in a minute → ORDER_VELOCITY
+  max-amount: 10000     # > ₹10,000 in a minute → AMOUNT_VELOCITY

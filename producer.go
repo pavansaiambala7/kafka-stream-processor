@@ -1,118 +1,180 @@
 // producer.go
 // This file contains the Kafka PRODUCER - the part that SENDS messages to Kafka.
 //
-// Think of it like a restaurant order system:
-// - Every time someone places an order, the producer sends that event to Kafka
-// - In this demo, we generate FAKE orders to simulate real traffic
+// It plays the role of the customer-facing app: it simulates new orders and
+// publishes them as "pending" events on the "order-events" topic. From there
+// the Spring Boot saga (inventory → payment → order) takes over, and the
+// Kafka Streams fraud detector watches for suspicious bursts.
 //
 // WHAT YOU'LL LEARN:
 // - How to connect to Kafka and send messages
 // - How to serialize (convert) Go structs to JSON
-// - How to use goroutines for concurrent operations
+// - How to propagate a trace through Kafka headers (OpenTelemetry)
 // - How to handle graceful shutdown with context
 
 package main
 
 import (
 	"context"
-	"encoding/json"  // For converting structs to JSON
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
-	"math/rand"      // For generating random data
+	mrand "math/rand/v2"
 	"time"
 
-	"github.com/segmentio/kafka-go"  // Kafka client library for Go
+	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StartProducer generates fake order events and sends them to Kafka
 // It runs until the context is cancelled (e.g., when you press Ctrl+C)
-func StartProducer(ctx context.Context) error {
-	// Create a Kafka writer (producer)
-	// This establishes a connection to the Kafka broker
+func StartProducer(ctx context.Context, cfg Config) error {
 	writer := &kafka.Writer{
-		Addr:         kafka.TCP("localhost:9092"),  // Kafka broker address
-		Topic:        "order-events",                // Topic name (like a "channel")
-		Balancer:     &kafka.LeastBytes{},           // Distributes messages evenly across partitions
-		BatchTimeout: 10 * time.Millisecond,         // Send batch every 10ms for low latency
-		RequiredAcks: kafka.RequireAll,               // Wait for all replicas to confirm (safety!)
+		Addr:         kafka.TCP(cfg.KafkaBrokers...),
+		Topic:        cfg.Topic,
+		Balancer:     &kafka.Hash{},         // Same key (order_id) → same partition → events of one order stay in order
+		BatchTimeout: 10 * time.Millisecond, // Send batch every 10ms for low latency
+		RequiredAcks: kafka.RequireAll,      // Wait for all replicas to confirm (safety!)
 	}
-	defer writer.Close()  // Clean up when function exits
+	defer writer.Close()
 
-	log.Println("📤 Producer started! Sending events to Kafka topic 'order-events'...")
+	log.Printf("📤 Producer started! Sending events to Kafka topic '%s'...", cfg.Topic)
 	log.Println("   Press Ctrl+C to stop")
 
-	// Counter to generate unique event IDs
 	eventCount := 0
-
-	// Main loop: generate and send events every 500ms
 	for {
-		select {
-		case <-ctx.Done():
-			// Context cancelled (Ctrl+C pressed) - shut down gracefully
-			log.Printf("📤 Producer stopped. Total events sent: %d\n", eventCount)
-			return nil
+		// Every FraudBurstEvery orders, one customer places many orders in a
+		// few seconds. This is what the fraud detector should catch.
+		batch := []OrderEvent{generateFakeEvent(randomCustomer())}
+		if cfg.FraudBurstEvery > 0 && eventCount > 0 && eventCount%cfg.FraudBurstEvery == 0 {
+			batch = generateBurst(randomCustomer(), cfg.FraudBurstSize)
+			log.Printf("🚨 Simulating a burst of %d orders from %s", len(batch), batch[0].CustomerID)
+		}
 
-		default:
-			// Generate a fake order event
-			event := generateFakeEvent(eventCount)
-			eventCount++
-
-			// Convert the Go struct to JSON bytes
-			// This is called "serialization" - turning structured data into a byte stream
-			jsonBytes, err := json.Marshal(event)
-			if err != nil {
-				log.Printf("❌ Failed to marshal event: %v\n", err)
-				continue  // Skip this event, try the next one
-			}
-
-			// Send the message to Kafka
-			err = writer.WriteMessages(ctx, kafka.Message{
-				Key:   []byte(event.EventID),  // Key determines which partition gets the message
-				Value: jsonBytes,              // The actual event data as JSON
-			})
-
-			if err != nil {
-				// Don't crash on error - just log and retry
+		for _, event := range batch {
+			if err := publish(ctx, writer, cfg.Topic, event); err != nil {
 				if ctx.Err() != nil {
-					return nil  // Context was cancelled, exit cleanly
+					log.Printf("📤 Producer stopped. Total events sent: %d\n", eventCount)
+					return nil
 				}
 				log.Printf("❌ Failed to send event: %v\n", err)
-				time.Sleep(1 * time.Second)  // Wait before retrying
+				sleep(ctx, time.Second)
 				continue
 			}
-
-			// Print progress every 10 events
+			eventCount++
 			if eventCount%10 == 0 {
 				log.Printf("📤 Sent %d events (latest: %s - %s ordered %s in %s)\n",
-					eventCount, event.EventID, event.CustomerName, event.Item, event.City)
+					eventCount, event.OrderID, event.CustomerName, event.Item, event.City)
 			}
+		}
 
-			// Wait 500ms between events (2 events per second)
-			// In production, this would be much faster!
-			time.Sleep(500 * time.Millisecond)
+		if !sleep(ctx, cfg.ProducerInterval) {
+			log.Printf("📤 Producer stopped. Total events sent: %d\n", eventCount)
+			return nil
 		}
 	}
 }
 
-// generateFakeEvent creates a random order event
-// This simulates real-world data that would come from an application
-func generateFakeEvent(counter int) OrderEvent {
-	// Pick random customer, item, city, and status
-	customer := SampleCustomers[rand.Intn(len(SampleCustomers))]
-	item := SampleItems[rand.Intn(len(SampleItems))]
-	city := SampleCities[rand.Intn(len(SampleCities))]
-	status := SampleStatuses[rand.Intn(len(SampleStatuses))]
-	quantity := rand.Intn(5) + 1  // 1 to 5 items
+// publish sends one event inside its own trace span. The span's context is
+// written into the Kafka headers so downstream services join the same trace.
+func publish(ctx context.Context, writer *kafka.Writer, topic string, event OrderEvent) error {
+	ctx, span := otel.Tracer(tracerName).Start(ctx, topic+" publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination.name", topic),
+			attribute.String("order.id", event.OrderID),
+			attribute.String("customer.id", event.CustomerID),
+		))
+	defer span.End()
+
+	jsonBytes, err := json.Marshal(event)
+	if err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("marshal event: %w", err)
+	}
+
+	msg := kafka.Message{
+		Key:   []byte(event.OrderID), // Key decides the partition: all events of one order go together
+		Value: jsonBytes,
+	}
+	otel.GetTextMapPropagator().Inject(ctx, headerCarrier{&msg})
+
+	if err := writer.WriteMessages(ctx, msg); err != nil {
+		span.RecordError(err)
+		return err
+	}
+	return nil
+}
+
+// generateFakeEvent creates a random new (pending) order for a customer.
+func generateFakeEvent(customer Customer) OrderEvent {
+	item := SampleItems[mrand.IntN(len(SampleItems))]
+	quantity := mrand.IntN(5) + 1 // 1 to 5 items
+	now := time.Now().UTC()
 
 	return OrderEvent{
-		EventID:      fmt.Sprintf("ORD-%05d", counter),  // e.g., "ORD-00042"
-		CustomerName: customer,
+		EventID:      newUUID(),
+		OrderID:      newOrderID(now),
+		CustomerID:   customer.ID,
+		CustomerName: customer.Name,
 		Item:         item.Name,
 		Quantity:     quantity,
 		Price:        item.Price,
 		TotalAmount:  item.Price * float64(quantity),
-		OrderStatus:  status,
-		City:         city,
-		CreatedAt:    time.Now().UTC(),
+		OrderStatus:  StatusPending,
+		City:         SampleCities[mrand.IntN(len(SampleCities))],
+		Source:       "go-simulator",
+		CreatedAt:    now,
+	}
+}
+
+// generateBurst creates n orders from the same customer.
+func generateBurst(customer Customer, n int) []OrderEvent {
+	events := make([]OrderEvent, n)
+	for i := range events {
+		events[i] = generateFakeEvent(customer)
+	}
+	return events
+}
+
+func randomCustomer() Customer {
+	return SampleCustomers[mrand.IntN(len(SampleCustomers))]
+}
+
+// newOrderID returns an ID like "ORD-20261206-7c1e9a2b". The random suffix
+// means IDs never repeat across producer restarts (the old counter-based IDs
+// restarted at ORD-00000, so the database silently dropped new orders).
+func newOrderID(t time.Time) string {
+	return fmt.Sprintf("ORD-%s-%s", t.Format("20060102"), randomHex(4))
+}
+
+// newUUID returns a random (version 4) UUID.
+func newUUID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// sleep waits for d, or returns false early if the context is cancelled.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }

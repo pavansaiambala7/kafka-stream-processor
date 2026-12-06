@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: inventory-service
+  config:
+    import: classpath:shared-defaults.yml
+  kafka:
+    consumer:
+      group-id: inventory-service
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/inventory_db
+    username: ${POSTGRES_USER:olake_user}
+    password: ${POSTGRES_PASSWORD:olake_pass}
+
+server:
+  port: ${PORT:8082}
+
+inventory:
+  restock-amount: 20        # units added to every item...
+  restock-interval-ms: 60000 # ...every minute
+  max-stock: 300

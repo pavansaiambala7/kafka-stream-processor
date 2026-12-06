@@ -1,40 +1,78 @@
 # docker-compose.yml
-# This file starts 3 services:
-#   1. Zookeeper - Kafka needs this to manage its cluster
-#   2. Kafka     - The message broker (events flow through here)
-#   3. PostgreSQL - The database where we store processed events
+# Starts the whole system:
+#
+#   Infrastructure: Zookeeper, Kafka, PostgreSQL, Jaeger (tracing UI)
+#   Go:             go-producer (order simulator), go-consumer (archives events to Postgres)
+#   Spring Boot:    order-service, inventory-service, payment-service (the saga)
+#                   fraud-service (Kafka Streams fraud detection)
+#
+#   docker compose up -d --build        → everything
+#   docker compose up -d kafka postgres jaeger kafka-init
+#                                       → only infrastructure, run apps from your IDE / go run
 
-version: '3.8'
+x-spring-env: &spring-env
+  KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+  POSTGRES_HOST: postgres
+  POSTGRES_USER: olake_user
+  POSTGRES_PASSWORD: olake_pass
+  OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
+
+x-spring-depends: &spring-depends
+  kafka-init:
+    condition: service_completed_successfully
+  postgres:
+    condition: service_healthy
 
 services:
   # Zookeeper: Kafka's coordination service
-  # Think of it as a "manager" that helps Kafka brokers communicate
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     container_name: zookeeper
     environment:
-      ZOOKEEPER_CLIENT_PORT: 2181   # Port Kafka uses to connect to Zookeeper
-    ports:
-      - "2181:2181"
+      ZOOKEEPER_CLIENT_PORT: 2181
 
-  # Kafka: The message broker
-  # Producers send messages here, Consumers read messages from here
+  # Kafka: The message broker.
+  # Two listeners: kafka:29092 for containers, localhost:9092 for apps on your laptop.
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka
     depends_on:
-      - zookeeper    # Kafka starts AFTER Zookeeper is ready
+      - zookeeper
     ports:
-      - "9092:9092"  # Port our Go app uses to connect to Kafka
+      - "9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      # Auto-create topics when producer first sends a message
+      # Needed for Kafka Streams exactly-once on a single broker
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Dead-letter topics (<topic>-dlt) are created on first use
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:29092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
 
-  # PostgreSQL: Our database to store processed events
+  # Creates the saga topics with 3 partitions, so 3 consumers per service can share the load.
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        for t in order-events inventory-events payment-events fraud-alerts; do
+          kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic $$t --partitions 3 --replication-factor 1
+        done
+
+  # PostgreSQL: stream_db for the Go archiver, plus one database per Spring service
   postgres:
     image: postgres:16-alpine
     container_name: postgres
@@ -45,9 +83,87 @@ services:
       POSTGRES_PASSWORD: olake_pass
       POSTGRES_DB: stream_db
     volumes:
-      # This runs init.sql when the database starts for the first time
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./infra/postgres/02-service-databases.sql:/docker-entrypoint-initdb.d/02-service-databases.sql
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U olake_user -d stream_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Jaeger: receives traces over OTLP and shows them at http://localhost:16686
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    container_name: jaeger
+    ports:
+      - "16686:16686"   # UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP
+
+  # ── Go ──────────────────────────────────────────────────────────────
+  go-producer:
+    build: .
+    command: ["-mode=producer"]
+    depends_on: *spring-depends
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: go-order-simulator
+      PRODUCER_INTERVAL: 1s
+      FRAUD_BURST_EVERY: "100"
+      FRAUD_BURST_SIZE: "15"
+
+  go-consumer:
+    build: .
+    command: ["-mode=consumer"]
+    depends_on: *spring-depends
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      POSTGRES_HOST: postgres
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: go-order-archiver
+
+  # ── Spring Boot ─────────────────────────────────────────────────────
+  order-service:
+    build:
+      context: ./services
+      args:
+        SERVICE: order-service
+    depends_on: *spring-depends
+    ports:
+      - "8081:8081"
+    environment: *spring-env
+
+  inventory-service:
+    build:
+      context: ./services
+      args:
+        SERVICE: inventory-service
+    depends_on: *spring-depends
+    ports:
+      - "8082:8082"
+    environment: *spring-env
+
+  payment-service:
+    build:
+      context: ./services
+      args:
+        SERVICE: payment-service
+    depends_on: *spring-depends
+    ports:
+      - "8083:8083"
+    environment: *spring-env
+
+  fraud-service:
+    build:
+      context: ./services
+      args:
+        SERVICE: fraud-service
+    depends_on: *spring-depends
+    ports:
+      - "8084:8084"
+    environment: *spring-env
 
 volumes:
   pgdata:    # Persistent storage so data survives container restarts

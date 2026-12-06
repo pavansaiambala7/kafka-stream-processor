@@ -2,17 +2,17 @@
 // This file contains the Kafka CONSUMER - the part that READS messages from Kafka
 // and stores them in PostgreSQL.
 //
-// This is the CORE of a data pipeline:
-//   Kafka (raw events) → Consumer (process) → PostgreSQL (stored data)
+// It archives every event on "order-events" (new orders from the Go simulator
+// and order-service, plus the confirmed/cancelled updates the saga produces)
+// into the order_events table, which gives a full audit log for analytics.
 //
-// This is essentially what OLake does, but OLake writes to Apache Iceberg
-// instead of PostgreSQL, and handles many more edge cases at scale.
+//   Kafka (raw events) → Consumer (process) → PostgreSQL (stored data)
 //
 // WHAT YOU'LL LEARN:
 // - How to read messages from Kafka using consumer groups
+// - How to commit offsets only AFTER the work is done (at-least-once delivery)
 // - How to deserialize JSON back into Go structs
-// - How to handle errors gracefully without crashing
-// - What "at-least-once delivery" means
+// - How to continue a distributed trace from Kafka headers
 
 package main
 
@@ -24,34 +24,35 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // StartConsumer reads events from Kafka and stores them in PostgreSQL
 // It uses a "consumer group" which allows multiple consumers to share the work
-func StartConsumer(ctx context.Context) error {
+func StartConsumer(ctx context.Context, cfg Config) error {
 	// ── Step 1: Connect to PostgreSQL ──────────────────────────────────
-	db, err := NewDatabase("localhost", "5432", "olake_user", "olake_pass", "stream_db")
+	db, err := NewDatabase(cfg.PostgresHost, cfg.PostgresPort, cfg.PostgresUser, cfg.PostgresPassword, cfg.PostgresDB)
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
 	}
-	defer db.Close()  // Close DB connection when consumer stops
+	defer db.Close()
 
 	// ── Step 2: Create Kafka Reader (Consumer) ────────────────────────
-	// A "consumer group" allows multiple instances of this consumer to
-	// work together. Kafka automatically divides the work (partitions)
-	// among all consumers in the same group.
+	// No CommitInterval: we commit offsets ourselves, after the insert worked.
 	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:        []string{"localhost:9092"},  // Kafka broker addresses
-		Topic:          "order-events",               // Topic to read from
-		GroupID:        "order-processor-group",       // Consumer group name
-		MinBytes:       1,                            // Read as soon as 1 byte is available
-		MaxBytes:       10e6,                         // Max 10MB per batch
-		CommitInterval: time.Second,                  // Commit offset every second
-		StartOffset:    kafka.FirstOffset,             // Start from the beginning if no offset exists
+		Brokers:     cfg.KafkaBrokers,
+		Topic:       cfg.Topic,
+		GroupID:     cfg.GroupID,
+		MinBytes:    1,
+		MaxBytes:    10e6,
+		StartOffset: kafka.FirstOffset, // Start from the beginning if no offset exists
 	})
 	defer reader.Close()
 
-	log.Println("📥 Consumer started! Reading from Kafka topic 'order-events'...")
+	log.Printf("📥 Consumer started! Reading from Kafka topic '%s'...", cfg.Topic)
 	log.Println("   Press Ctrl+C to stop")
 
 	// ── Step 3: Main processing loop ──────────────────────────────────
@@ -59,72 +60,103 @@ func StartConsumer(ctx context.Context) error {
 	errorCount := 0
 	startTime := time.Now()
 
-	for {
-		// Check if context is cancelled (Ctrl+C pressed)
-		if ctx.Err() != nil {
-			break
-		}
-
-		// Read a message from Kafka
-		// This BLOCKS (waits) until a new message is available
-		msg, err := reader.ReadMessage(ctx)
+	for ctx.Err() == nil {
+		// FetchMessage (unlike ReadMessage) does NOT commit the offset.
+		// If we crash before CommitMessages, Kafka gives us the message again.
+		msg, err := reader.FetchMessage(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				break  // Context cancelled, exit cleanly
+				break
 			}
 			log.Printf("❌ Error reading from Kafka: %v\n", err)
 			errorCount++
-			time.Sleep(time.Second)  // Wait before retrying
+			sleep(ctx, time.Second)
 			continue
 		}
 
-		// ── Step 4: Deserialize the JSON message ──────────────────────
-		// Convert the raw bytes back into our OrderEvent struct
-		var event OrderEvent
-		if err := json.Unmarshal(msg.Value, &event); err != nil {
-			log.Printf("❌ Failed to parse message: %v (raw: %s)\n", err, string(msg.Value))
+		stored, err := handleMessage(ctx, db, msg)
+		if err != nil {
+			// Only happens when ctx was cancelled mid-retry: don't commit,
+			// the message is read again on the next start.
+			break
+		}
+		if stored {
+			processedCount++
+		} else {
 			errorCount++
-			continue
 		}
 
-		// ── Step 5: Store in PostgreSQL ───────────────────────────────
-		if err := db.InsertEvent(event); err != nil {
-			log.Printf("❌ Failed to store event %s: %v\n", event.EventID, err)
-			errorCount++
-			continue
+		if err := reader.CommitMessages(ctx, msg); err != nil && ctx.Err() == nil {
+			log.Printf("❌ Failed to commit offset: %v\n", err)
 		}
 
-		processedCount++
-
-		// Print progress every 10 events with stats
-		if processedCount%10 == 0 {
+		if processedCount > 0 && processedCount%10 == 0 && stored {
 			elapsed := time.Since(startTime).Seconds()
-			rate := float64(processedCount) / elapsed
-
-			// Also get the total count from the database
 			totalInDB, _ := db.GetEventCount()
-
 			log.Printf("📥 Processed: %d events | Errors: %d | Rate: %.1f events/sec | Total in DB: %d",
-				processedCount, errorCount, rate, totalInDB)
+				processedCount, errorCount, float64(processedCount)/elapsed, totalInDB)
 		}
 	}
 
-	// ── Step 6: Print final summary ──────────────────────────────────
-	elapsed := time.Since(startTime).Seconds()
+	printSummary(db, processedCount, errorCount, time.Since(startTime))
+	return nil
+}
+
+// handleMessage stores one Kafka message. It returns stored=false for a
+// message that can never be stored (bad JSON), so the caller skips it.
+// Database errors are retried with backoff until they succeed or ctx ends,
+// because skipping them would lose data.
+func handleMessage(ctx context.Context, db *Database, msg kafka.Message) (stored bool, err error) {
+	// Continue the trace that the producer started (Go or Java).
+	ctx = otel.GetTextMapPropagator().Extract(ctx, headerCarrier{&msg})
+	ctx, span := otel.Tracer(tracerName).Start(ctx, msg.Topic+" process",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination.name", msg.Topic),
+			attribute.Int("messaging.kafka.partition", msg.Partition),
+			attribute.Int64("messaging.kafka.offset", msg.Offset),
+		))
+	defer span.End()
+
+	var event OrderEvent
+	if err := json.Unmarshal(msg.Value, &event); err != nil {
+		log.Printf("❌ Skipping message that is not valid JSON: %v (raw: %s)\n", err, string(msg.Value))
+		span.SetStatus(codes.Error, "invalid JSON")
+		return false, nil
+	}
+	span.SetAttributes(attribute.String("order.id", event.OrderID), attribute.String("order.status", event.OrderStatus))
+
+	backoff := 500 * time.Millisecond
+	for {
+		err := db.InsertEvent(ctx, event)
+		if err == nil {
+			return true, nil
+		}
+		span.RecordError(err)
+		log.Printf("❌ Failed to store event %s, retrying in %s: %v\n", event.EventID, backoff, err)
+		if !sleep(ctx, backoff) {
+			return false, ctx.Err()
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func printSummary(db *Database, processedCount, errorCount int, elapsed time.Duration) {
+	secs := elapsed.Seconds()
 	log.Println("\n" + "═══════════════════════════════════════════")
 	log.Println("📊 CONSUMER SUMMARY")
 	log.Println("═══════════════════════════════════════════")
 	log.Printf("   Total processed : %d events\n", processedCount)
 	log.Printf("   Total errors    : %d\n", errorCount)
-	log.Printf("   Duration        : %.1f seconds\n", elapsed)
-	if elapsed > 0 {
-		log.Printf("   Avg throughput  : %.1f events/sec\n", float64(processedCount)/elapsed)
+	log.Printf("   Duration        : %.1f seconds\n", secs)
+	if secs > 0 {
+		log.Printf("   Avg throughput  : %.1f events/sec\n", float64(processedCount)/secs)
 	}
 
-	// Print city-wise summary from database
 	summaries, err := db.GetCitySummary()
 	if err == nil && len(summaries) > 0 {
-		log.Println("\n📍 City-wise Order Summary:")
+		log.Println("\n📍 City-wise Confirmed Order Summary:")
 		log.Println("   City          | Orders | Revenue (₹)")
 		log.Println("   --------------|--------|------------")
 		for _, s := range summaries {
@@ -132,6 +164,4 @@ func StartConsumer(ctx context.Context) error {
 		}
 	}
 	log.Println("═══════════════════════════════════════════")
-
-	return nil
 }
